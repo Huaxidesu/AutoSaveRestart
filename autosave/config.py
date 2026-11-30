@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import re
 from copy import deepcopy
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from datetime import datetime, timedelta
 from typing import Any, Dict, List, Mapping, MutableMapping, Optional, Tuple
 
@@ -39,6 +39,8 @@ CONFIG_NOTES: List[str] = [
     "每日重启时刻：服务器本地时间 HH:MM，设定后优先于间隔重启，例如 01:00。留空关闭每日排期。",
     "重启标题：true 在重启倒计时开始、过半及最后十秒显示屏幕标题。GTNH 需客户端启用 GTNHLib 标题渲染。",
     "循环公告：设置间隔秒数和一行文字，间隔 0 或文字为空时停用。",
+    "维护踢出理由：通过 Essentials 踢出在线玩家的默认理由，留空跳过。",
+    "代理维护：启用后，维护停服前须得到本机 AEMobileBridge 确认。",
     "崩溃次数上限：统计窗口内异常退出达到该次数后暂停自动拉起，0 表示不限制，默认 3。",
     "崩溃统计窗口分钟：异常退出的统计窗口长度，单位分钟，默认 10。",
     "重启指令：自动重启时发送给服务端的指令，默认 stop。",
@@ -143,7 +145,17 @@ DEFAULT_MESSAGES: Dict[str, str] = {
     "自动拉起失败": "【自动重启】服务端进程未能启动，已放弃本次自动拉起。",
 }
 
+DEFAULT_PROXY_MAINTENANCE: Dict[str, Any] = {
+    "启用": False,
+    "端口": 44445,
+    "子服": "",
+    "密钥": "",
+    "提示文字": "服务器正在维护，请稍后再试。",
+}
+
 DEFAULT_CONFIG: Dict[str, Any] = {
+    "维护踢出理由": "",
+    "代理维护": DEFAULT_PROXY_MAINTENANCE,
     "配置说明": CONFIG_NOTES,
     "保存间隔分钟": 30,
     "保存预警秒数": 60,
@@ -397,6 +409,57 @@ def normalize_announcement_text(value: Any) -> str:
     return " ".join(value.splitlines()).strip() if isinstance(value, str) else ""
 
 
+def read_maintenance_line(value: Any, key: str, *, maximum: int) -> str:
+    if not isinstance(value, str) or any(
+        ord(char) < 32 or 127 <= ord(char) <= 159 or char in "\u2028\u2029"
+        for char in value
+    ):
+        raise ValueError(f"{key}须为单行文本，且不得含控制字符")
+    try:
+        size = len(value.encode("utf-8"))
+    except UnicodeEncodeError:
+        raise ValueError(f"{key}须为有效的 Unicode 文本") from None
+    if size > maximum:
+        raise ValueError(f"{key}最多允许 {maximum} 个 UTF-8 字节")
+    return value.strip()
+
+
+@dataclass(frozen=True)
+class ProxyMaintenanceConfig:
+    enabled: bool = False
+    port: int = DEFAULT_PROXY_MAINTENANCE["端口"]
+    server: str = ""
+    token: str = field(default="", repr=False)
+    message: str = DEFAULT_PROXY_MAINTENANCE["提示文字"]
+
+    def to_dict(self) -> Dict[str, Any]:
+        return {"启用": self.enabled, "端口": self.port, "子服": self.server,
+                "密钥": self.token, "提示文字": self.message}
+
+    @classmethod
+    def parse(cls, raw: Any) -> ProxyMaintenanceConfig:
+        if not isinstance(raw, Mapping):
+            raise ValueError("代理维护须为 JSON 对象")
+        values = {**DEFAULT_PROXY_MAINTENANCE, **raw}
+        if values.keys() != DEFAULT_PROXY_MAINTENANCE.keys():
+            raise ValueError("代理维护含未知配置项")
+        enabled, port = values["启用"], values["端口"]
+        if type(enabled) is not bool:
+            raise ValueError("代理维护.启用须为布尔值")
+        if type(port) is not int or not 1 <= port <= 65535:
+            raise ValueError("代理维护.端口须为 1 至 65535 的整数")
+        server = read_maintenance_line(values["子服"], "代理维护.子服", maximum=255)
+        token = read_maintenance_line(values["密钥"], "代理维护.密钥", maximum=1024)
+        message = read_maintenance_line(values["提示文字"], "代理维护.提示文字", maximum=1024)
+        if token and (token != values["密钥"] or not re.fullmatch(r"[A-Za-z0-9_-]{32,128}", token)):
+            raise ValueError("代理维护.密钥须为 32 至 128 个 ASCII 字母、数字、下划线或连字符")
+        if len(message.encode("utf-16-le")) // 2 > 256:
+            raise ValueError("代理维护.提示文字最多允许 256 个 UTF-16 代码单元")
+        if enabled and not (server and token and message):
+            raise ValueError("启用代理维护时，子服、密钥和提示文字均须填写")
+        return cls(enabled, port, server, token, message)
+
+
 @dataclass(frozen=True)
 class AutoSaveConfig:
     interval_minutes: int
@@ -411,6 +474,8 @@ class AutoSaveConfig:
     messages: MessageConfig
     restart_title: bool = False
     announcement: AnnouncementConfig = AnnouncementConfig()
+    maintenance_kick_reason: str = ""
+    proxy_maintenance: ProxyMaintenanceConfig = ProxyMaintenanceConfig()
 
     @property
     def interval_seconds(self) -> int:
@@ -434,6 +499,8 @@ class AutoSaveConfig:
             "播报方式": self.broadcast_mode,
             "重启标题": self.restart_title,
             "循环公告": self.announcement.to_dict(),
+            "维护踢出理由": self.maintenance_kick_reason,
+            "代理维护": self.proxy_maintenance.to_dict(),
         }
         payload.update(self.restart.to_dict())
         payload.update(
@@ -508,6 +575,8 @@ def deep_merge_defaults(
 
 def parse_config(raw: Mapping[str, Any]) -> Tuple[AutoSaveConfig, bool]:
     working: Dict[str, Any] = deepcopy(dict(raw))
+    proxy = ProxyMaintenanceConfig.parse(working.get("代理维护", {}))
+    kick_reason = read_maintenance_line(working.get("维护踢出理由", ""), "维护踢出理由", maximum=1024)
     changed = migrate_legacy_config(working)
     if deep_merge_defaults(working, DEFAULT_CONFIG):
         changed = True
@@ -629,6 +698,8 @@ def parse_config(raw: Mapping[str, Any]) -> Tuple[AutoSaveConfig, bool]:
         messages=messages,
         restart_title=restart_title,
         announcement=announcement,
+        maintenance_kick_reason=kick_reason,
+        proxy_maintenance=proxy,
     )
 
     if config.to_dict() != working:

@@ -32,7 +32,9 @@ from .config import (
     default_config_dict,
     normalize_announcement_text,
     parse_config,
+    read_maintenance_line,
 )
+from .proxy_maintenance import ProxyMaintenanceError, request_maintenance
 
 
 T = TypeVar("T")
@@ -129,7 +131,7 @@ HELP_LINES: Tuple[str, ...] = (
     "{root} delay <时长>    把下一次自动重启往后推，支持 30m、2h、90s、1h30m、1h30m15s",
     "{root} guard on       开启崩溃守护并清零崩溃计数",
     "{root} guard off      关闭崩溃守护，服务端停止后不再自动拉起",
-    "{root} maintenance    正常停止 Minecraft，保留 MCDR 并暂停自动拉起",
+    "{root} stop [理由]    正常停止 Minecraft，保留 MCDR 并暂停自动拉起",
     "{root} start          立即启动已停止的 Minecraft，启动完成后结束维护",
     "{root} shutdown       关闭崩溃守护并立即关服，之后不会自动拉起",
     "{root} shutdown <时长> 预约关服：先播报并按折半节奏提醒，到点后保存并关服",
@@ -154,7 +156,7 @@ HELP_LINES: Tuple[str, ...] = (
     "",
     "【自动重启规则】",
     "崩溃守护开启时，服务端崩溃或控制台执行 stop 后会自动拉起。计划内重启不依赖守护开关。",
-    "执行 maintenance 后，请在 MCDR 控制台执行 start 结束维护。shutdown 会关闭 Minecraft 和 MCDR。",
+    "执行 !!autosave stop 后，请在 MCDR 控制台执行 !!autosave start 结束维护。shutdown 会关闭 Minecraft 和 MCDR。",
     "「崩溃统计窗口分钟」内异常退出达到「崩溃次数上限」时自动拉起暂停，需执行 guard on 恢复。",
     "服务端在启动阶段（未输出 Done）退出属于启动失败，连续 2 次后同样暂停拉起。",
     "未设置每日重启时刻且间隔为 0 时，delay 会从当前时刻起预约一次重启。",
@@ -325,7 +327,7 @@ class AutoSaveManager:
     def start(self) -> None:
         self._register_commands()
         if self.server.is_server_startup():
-            self.handle_server_startup()
+            self.handle_server_startup(clear_proxy=False)
         else:
             with self._lock:
                 self._awaiting_startup = True
@@ -428,7 +430,7 @@ class AutoSaveManager:
             self._announcement_generation += 1
         self._apply_exit_flag()
 
-    def handle_server_startup(self) -> None:
+    def handle_server_startup(self, *, clear_proxy: bool = True) -> None:
         now = time.monotonic()
         with self._lock:
             if self._shutdown:
@@ -444,6 +446,8 @@ class AutoSaveManager:
                 if not self._flow_active:
                     self._schedule_auto_cycle_locked()
                 self._refresh_announcement_locked()
+            if clear_proxy and not self._maintenance and self._proxy_clear_safe_locked():
+                self._clear_proxy_maintenance_locked()
         self._apply_exit_flag()
 
     def handle_server_stop(self, return_code: int) -> None:
@@ -663,7 +667,9 @@ class AutoSaveManager:
             .then(Literal("on").runs(self._command_guard_on))
             .then(Literal("off").runs(self._command_guard_off))
         )
-        root.then(Literal("maintenance").runs(self._command_maintenance))
+        for stop_name in ("stop", "maintenance"):
+            root.then(Literal(stop_name).runs(self._command_maintenance)
+                      .then(GreedyText("reason").runs(self._command_maintenance)))
         root.then(Literal("start").runs(self._command_start))
         root.then(
             Literal("announce")
@@ -1297,13 +1303,51 @@ class AutoSaveManager:
             )
         )
 
-    def _command_maintenance(self, source: CommandSource) -> None:
+    def _proxy_clear_safe_locked(self) -> bool:
+        return (self.config.proxy_maintenance.enabled and self._startup_done
+                and self._pending_stop is None and self.server.is_server_running()
+                and self.server.is_server_startup())
+
+    def _clear_proxy_maintenance_locked(self, source: Optional[CommandSource] = None) -> None:
+        config = self.config.proxy_maintenance
+        try:
+            if request_maintenance(config):
+                request_maintenance(config, False)
+                self.server.logger.info("代理维护已解除：%s", config.server)
+                if source is not None:
+                    source.reply(self._styled_text("代理维护已解除。", RColor.aqua))
+            elif source is not None:
+                source.reply(self._styled_text("服务器已就绪，代理未处于维护状态。", RColor.yellow))
+        except ProxyMaintenanceError as error:
+            message = f"未能确认代理维护已解除：{error}。服务端就绪后可执行 {self.config.command_root} start 重试。"
+            self.server.logger.warning(message)
+            if source is not None:
+                source.reply(self._styled_text(message, RColor.red))
+
+    def _command_maintenance(
+        self, source: CommandSource, context: Optional[Dict[str, Any]] = None,
+    ) -> None:
+        reason = self.config.maintenance_kick_reason
+        if context is not None and "reason" in context:
+            try:
+                reason = read_maintenance_line(context["reason"], "踢出理由", maximum=1024)
+            except ValueError as error:
+                source.reply(self._styled_text(str(error), RColor.red))
+                return
         with self._lock:
             if self._shutdown:
                 return
             if self._maintenance and not self._maintenance_starting:
                 source.reply(self._styled_text("已处于维护停服状态。", RColor.yellow))
                 return
+            if self.config.proxy_maintenance.enabled:
+                try:
+                    request_maintenance(self.config.proxy_maintenance, True)
+                except ProxyMaintenanceError as error:
+                    message = f"未能确认代理已进入维护：{error}。本次未踢出玩家或发送停服指令。"
+                    self.server.logger.warning(message)
+                    source.reply(self._styled_text(message, RColor.red))
+                    return
             self._maintenance = True
             self._maintenance_starting = self._maintenance_start_queued = False
             server_running = self.server.is_server_running()
@@ -1318,7 +1362,20 @@ class AutoSaveManager:
 
         self._apply_exit_flag()
         if server_running:
-            self.server.stop()
+            if reason:
+                self.server.execute(f"essentials:kickall {reason}")
+            if not self.server.stop() and self.server.is_server_running():
+                with self._lock:
+                    self._pending_stop = None
+                    self._maintenance = False
+                if self.server.is_server_startup():
+                    self.handle_server_startup(clear_proxy=False)
+                message = "Minecraft 未接受停服请求。请检查服务端状态。"
+                if self.config.proxy_maintenance.enabled:
+                    message += f"服务端就绪后可执行 {self.config.command_root} start 解除代理维护。"
+                self.server.logger.warning(message)
+                source.reply(self._styled_text(message, RColor.red))
+                return
         source.reply(self._styled_text(
             "已进入维护停服。Minecraft 停止后，请在 MCDR 控制台执行 "
             f"{self.config.command_root} start 立即启动。",
@@ -1332,6 +1389,9 @@ class AutoSaveManager:
             if self._pending_stop is StopIntent.MAINTENANCE:
                 self._maintenance_start_queued = True
                 source.reply(self._styled_text("已登记启动，待本次维护停服确认后立即启动。", RColor.aqua))
+                return
+            if self._proxy_clear_safe_locked() and not self._maintenance:
+                self._clear_proxy_maintenance_locked(source)
                 return
             if self._pending_stop is not None or self.server.is_server_running() or self._maintenance_starting:
                 source.reply(self._styled_text(self.config.messages.server_already_running, RColor.yellow))
