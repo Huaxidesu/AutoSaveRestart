@@ -1,6 +1,6 @@
 {
   "id": "autosave",
-  "version": "1.5.0",
+  "version": "1.6.0",
   "name": "AutoSaveRestart",
   "description": "适配 Thermos 和 GTNH 1.7.10 的自动保存、崩溃守护与定时重启插件。支持逐秒重启播报、GTNHLib 标题、循环公告与维护停服。",
   "link": "https://github.com/Huaxidesu/AutoSaveRestart",

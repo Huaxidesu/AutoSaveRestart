@@ -111,6 +111,64 @@ class ProxyMaintenanceTests(unittest.TestCase):
         self.assertEqual(self.bridge.events, ['maintenance_set', 'essentials:kickall 一次性 理由', 'stop'])
         self.assertEqual(self.bridge.requests[0]['message'], '代理维护中')
 
+    def test_timed_stop_saves_then_activates_proxy_kicks_and_holds(self):
+        manager = self.manager(崩溃守护=True, 播报方式='tellraw')
+        manager._command_maintenance(self.source, {'reason': '2s 更新 整合包'})
+        self.assertTrue(self.server.running)
+        self.assertFalse(self.bridge.active)
+        future = manager._cycle_future
+        self.assertIsNotNone(future)
+        future.result(timeout=5)
+        self.assertEqual(self.bridge.events, ['save-all', 'maintenance_set',
+                         'essentials:kickall 更新 整合包', 'stop'])
+        self.assertEqual(self.bridge.requests[0]['message'], '代理维护中')
+        self.assertTrue(all(any(f'{second} 秒' in line and '维护停服' in line
+                                for line in self.server.messages) for second in (2, 1)))
+        manager.handle_server_stop(0)
+        self.assertTrue(manager.maintenance_state()[0])
+        self.assertEqual(self.server.start_calls, 0)
+        self.assertIsNone(manager._restart_deadline)
+
+    def test_timed_stop_cancel_has_no_save_kick_or_proxy_effect(self):
+        manager = self.manager(播报方式='tellraw')
+        manager._command_maintenance(self.source, {'reason': '5m 更新整合包'})
+        future = manager._cycle_future
+        self.assertIsNotNone(future)
+        manager._command_cancel(self.source)
+        future.result(timeout=3)
+        self.assertEqual(self.bridge.events, [])
+        self.assertTrue(self.server.running)
+        self.assertTrue(any('维护停服' in m and '取消' in m for m in self.server.messages))
+
+    def test_timed_stop_proxy_failure_leaves_backend_running(self):
+        manager = self.manager(播报方式='tellraw')
+        self.bridge.response = b'{"ok":false}\n'
+        with self.assertLogs(self.server.logger, 'WARNING'):
+            manager._command_maintenance(self.source, {'reason': '1s'})
+            future = manager._cycle_future
+            self.assertIsNotNone(future)
+            future.result(timeout=4)
+        self.assertEqual(self.bridge.events, ['save-all', 'maintenance_set'])
+        self.assertTrue(self.server.running)
+        self.assertFalse(manager.maintenance_state()[0])
+
+    def test_invalid_duration_is_not_an_immediate_kick_reason(self):
+        manager = self.manager()
+        for text in ('0s 更新', '-5m', '5min 更新', '1.5s 更新', '999999h', '²s', '5m10x'):
+            with self.subTest(text=text):
+                manager._command_maintenance(self.source, {'reason': text})
+                self.assertEqual(self.bridge.events, [])
+                self.assertTrue(self.server.running)
+                self.assertIn('时长', self.source.replies[-1])
+
+    def test_short_alias_default_and_legacy_default_config(self):
+        for raw in ({}, {'指令别名': ['!!as']}):
+            config, _ = parse_config(raw)
+            self.assertIn('!!auto', config.command_aliases)
+        for aliases in ([], ['!!custom']):
+            config, _ = parse_config({'指令别名': aliases})
+            self.assertEqual(config.command_aliases, tuple(aliases))
+
     def test_strict_configuration(self):
         for block in [True, {'启用': 'true'}, {**self.proxy, '端口': True},
                       {**self.proxy, '端口': 65536}, {**self.proxy, '子服': ' '},

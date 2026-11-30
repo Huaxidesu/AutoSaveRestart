@@ -45,7 +45,7 @@ CONFIG_NOTES: List[str] = [
     "崩溃统计窗口分钟：异常退出的统计窗口长度，单位分钟，默认 10。",
     "重启指令：自动重启时发送给服务端的指令，默认 stop。",
     "主指令：插件管理指令的名称，默认 !!autosave。",
-    "指令别名：主指令的别名列表，默认 !!as。",
+    "指令别名：主指令的别名列表，默认 !!as、!!auto。",
     "权限等级：执行管理指令所需的 MCDR 权限等级，3 为管理员，4 为所有者。",
     "提示文字：播报与回复文案，可用占位符见 README 的「提示文字占位符」一节。",
 ]
@@ -172,7 +172,7 @@ DEFAULT_CONFIG: Dict[str, Any] = {
     "崩溃统计窗口分钟": 10,
     "重启指令": DEFAULT_STOP_COMMAND,
     "主指令": "!!autosave",
-    "指令别名": ["!!as"],
+    "指令别名": ["!!as", "!!auto"],
     "权限等级": 3,
     "提示文字": DEFAULT_MESSAGES,
 }
@@ -578,6 +578,9 @@ def parse_config(raw: Mapping[str, Any]) -> Tuple[AutoSaveConfig, bool]:
     proxy = ProxyMaintenanceConfig.parse(working.get("代理维护", {}))
     kick_reason = read_maintenance_line(working.get("维护踢出理由", ""), "维护踢出理由", maximum=1024)
     changed = migrate_legacy_config(working)
+    if working.get("主指令", DEFAULT_CONFIG["主指令"]) == DEFAULT_CONFIG["主指令"] and working.get("指令别名") == ["!!as"]:
+        working["指令别名"] = list(DEFAULT_CONFIG["指令别名"])
+        changed = True
     if deep_merge_defaults(working, DEFAULT_CONFIG):
         changed = True
 

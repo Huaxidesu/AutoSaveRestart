@@ -865,7 +865,7 @@ class ScheduledFlowTests(unittest.TestCase):
             "interval_seconds",
             new_callable=mock.PropertyMock,
             return_value=0.5,
-        ), mock.patch("autosave.plugin.RESTART_APPOINTMENT_COUNTDOWN_SECONDS", 1):
+        ), mock.patch("autosave.plugin.APPOINTMENT_COUNTDOWN_SECONDS", 1):
             manager._command_restart(source, {"duration": "2s"})
             self.assertTrue(
                 self._wait_for(

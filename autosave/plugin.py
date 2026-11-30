@@ -66,7 +66,7 @@ STARTUP_FAILURE_LIMIT = 2
 RESTART_START_ATTEMPTS = 3
 RESTART_RETRY_INTERVAL_SECONDS = 5.0
 RESTART_TITLE_FINAL_SECONDS = 10
-RESTART_APPOINTMENT_COUNTDOWN_SECONDS = 5 * 60
+APPOINTMENT_COUNTDOWN_SECONDS = 5 * 60
 _RESTART_MESSAGE_OPTION = re.compile(r"(?:^|\s)--message(?=\s|$)")
 _PLAYER_NAME = re.compile(r"[A-Za-z0-9_]{1,16}")
 
@@ -131,7 +131,7 @@ HELP_LINES: Tuple[str, ...] = (
     "{root} delay <时长>    把下一次自动重启往后推，支持 30m、2h、90s、1h30m、1h30m15s",
     "{root} guard on       开启崩溃守护并清零崩溃计数",
     "{root} guard off      关闭崩溃守护，服务端停止后不再自动拉起",
-    "{root} stop [理由]    正常停止 Minecraft，保留 MCDR 并暂停自动拉起",
+    "{root} stop [时长] [理由]    正常停止 Minecraft，保留 MCDR 并暂停自动拉起",
     "{root} start          立即启动已停止的 Minecraft，启动完成后结束维护",
     "{root} shutdown       关闭崩溃守护并立即关服，之后不会自动拉起",
     "{root} shutdown <时长> 预约关服：先播报并按折半节奏提醒，到点后保存并关服",
@@ -142,8 +142,8 @@ HELP_LINES: Tuple[str, ...] = (
     "{root} announce off          关闭循环公告并保存配置",
     "",
     "【预约播报】",
-    "restart 与 shutdown 带上时长后不会立即执行，而是进入预约等待。",
-    "长时预约重启先发一条通知，可按剩余时间折半提醒，最后 5 分钟每秒播报。",
+    "restart、stop 与 shutdown 带上时长后不会立即执行，而是进入预约等待。",
+    "长时预约重启或维护停服先发一条通知，可按剩余时间折半提醒，最后 5 分钟每秒播报。",
     "--message 可覆盖本次重启的聊天播报，{seconds} 会替换为剩余秒数。",
     "预约关服仍按原有预警与倒计时配置执行。",
     "预约期间仍按「保存间隔分钟」自动保存，避免长时间等待丢失进度。",
@@ -241,6 +241,7 @@ class FlowKind(Enum):
     SAVE = "save"
     RESTART = "restart"
     SHUTDOWN = "shutdown"
+    MAINTENANCE = "maintenance"
 
 
 class StopIntent(Enum):
@@ -991,7 +992,7 @@ class AutoSaveManager:
                 self._current_flow_save_at = deadline
                 future = self.server.schedule_task(
                     self._delayed_manual_cycle(
-                        generation, kind, delay_seconds, deadline, self._actor_name(source), custom_message,
+                        generation, kind, delay_seconds, deadline, self._actor_name(source), custom_message, source,
                     )
                 )
             else:
@@ -1011,12 +1012,15 @@ class AutoSaveManager:
             remaining = self._format_duration(delay_seconds)
             if kind is FlowKind.RESTART:
                 notice = (
-                    "最后 5 分钟逐秒播报。" if delay_seconds > RESTART_APPOINTMENT_COUNTDOWN_SECONDS
+                    "最后 5 分钟逐秒播报。" if delay_seconds > APPOINTMENT_COUNTDOWN_SECONDS
                     else "从现在开始逐秒播报。"
                 )
                 message = self._format_message(
                     self.config.messages.schedule_restart_confirmed, remaining=remaining, countdown_notice=notice,
                 )
+            elif kind is FlowKind.MAINTENANCE:
+                notice = "最后 5 分钟逐秒播报。" if delay_seconds > APPOINTMENT_COUNTDOWN_SECONDS else "从现在开始逐秒播报。"
+                message = f"已预约 {remaining} 后维护停服。{notice}"
             else:
                 message = self._format_message(
                     self.config.messages.schedule_confirmed, action=self._flow_action_text(kind), remaining=remaining,
@@ -1041,14 +1045,15 @@ class AutoSaveManager:
 
     @staticmethod
     def _flow_action_text(kind: FlowKind) -> str:
-        """播报中使用的动作名，用于拼接「发起重启」「距离关服还有」这类文案。"""
-        return "关服" if kind is FlowKind.SHUTDOWN else "重启"
+        return {FlowKind.SHUTDOWN: "关服", FlowKind.MAINTENANCE: "维护停服"}.get(kind, "重启")
 
     def _cancelled_template(self, kind: FlowKind) -> str:
         """按流程类型选择取消播报文案，避免重启被取消时提示「保存已取消」。"""
         messages = self.config.messages
         if kind is FlowKind.SHUTDOWN:
             return messages.shutdown_cancelled
+        if kind is FlowKind.MAINTENANCE:
+            return "【维护停服】本次维护停服已取消：{reason}"
         if kind is FlowKind.RESTART:
             return messages.restart_cancelled
         return messages.cancelled
@@ -1328,14 +1333,38 @@ class AutoSaveManager:
         self, source: CommandSource, context: Optional[Dict[str, Any]] = None,
     ) -> None:
         reason = self.config.maintenance_kick_reason
+        seconds = None
         if context is not None and "reason" in context:
             try:
-                reason = read_maintenance_line(context["reason"], "踢出理由", maximum=1024)
+                argument = read_maintenance_line(context["reason"], "踢出理由", maximum=1024)
             except ValueError as error:
                 source.reply(self._styled_text(str(error), RColor.red))
                 return
+            words = argument.split(maxsplit=1)
+            if words and words[0].lstrip("+-−.,，＋－．")[:1].isdigit():
+                try:
+                    seconds = parse_duration(words[0])
+                except ValueError:
+                    seconds = None
+                if seconds is None:
+                    source.reply(self._styled_text("维护时长无效，请使用 5m、90s 或 1h30m 等格式。", RColor.red))
+                    return
+                if len(words) > 1:
+                    reason = words[1]
+            else:
+                reason = argument
+        if seconds is not None:
+            self._start_manual_flow(source, FlowKind.MAINTENANCE, seconds, custom_message=reason)
+            return
+        self._enter_maintenance(source, reason)
+
+    def _enter_maintenance(
+        self, source: CommandSource, reason: str, *, generation: Optional[int] = None,
+    ) -> None:
         with self._lock:
-            if self._shutdown:
+            if self._shutdown or (generation is not None and (
+                not self._is_action_allowed_locked(generation) or not self.server.is_server_running()
+            )):
                 return
             if self._maintenance and not self._maintenance_starting:
                 source.reply(self._styled_text("已处于维护停服状态。", RColor.yellow))
@@ -1640,22 +1669,26 @@ class AutoSaveManager:
         deadline: float,
         actor: str,
         custom_message: Optional[str],
+        source: CommandSource,
     ) -> None:
+        uses_full_countdown = kind in (FlowKind.RESTART, FlowKind.MAINTENANCE)
         warning_seconds = min(
-            RESTART_APPOINTMENT_COUNTDOWN_SECONDS if kind is FlowKind.RESTART else self.config.warning_seconds,
+            APPOINTMENT_COUNTDOWN_SECONDS if uses_full_countdown else self.config.warning_seconds,
             delay_seconds,
         )
         delegated = False
         try:
-            if delay_seconds > warning_seconds or kind is not FlowKind.RESTART:
+            if delay_seconds > warning_seconds or not uses_full_countdown:
                 if not await self._run_delayed_phase(
-                    generation, kind, delay_seconds, deadline, warning_seconds, actor, custom_message,
+                    generation, kind, delay_seconds, deadline, warning_seconds, actor,
+                    None if kind is FlowKind.MAINTENANCE else custom_message,
                 ):
                     return
 
             delegated = True
             await self._run_save_flow(
-                generation, kind, warning_seconds=warning_seconds, deadline=deadline, custom_message=custom_message,
+                generation, kind, warning_seconds=warning_seconds, deadline=deadline,
+                custom_message=custom_message, maintenance_source=source if kind is FlowKind.MAINTENANCE else None,
             )
         except asyncio.CancelledError:
             pass
@@ -1838,8 +1871,9 @@ class AutoSaveManager:
         deadline: Optional[float] = None,
         scheduled_restart_at: Optional[float] = None,
         custom_message: Optional[str] = None,
+        maintenance_source: Optional[CommandSource] = None,
     ) -> None:
-        """推进保存或停服流程。重启使用固定截止时刻，保存和关服保留原有节奏。"""
+        """重启和维护停服使用固定截止时刻。"""
         try:
             if not await self._server_running_async(generation):
                 self.server.logger.info(
@@ -1857,11 +1891,12 @@ class AutoSaveManager:
                 self._flow_templates(config_snapshot, kind)
             )
 
-            if kind is FlowKind.RESTART:
+            if kind in (FlowKind.RESTART, FlowKind.MAINTENANCE):
                 if deadline is None:
                     deadline = time.monotonic() + warning
                 if not await self._run_restart_countdown(
                     generation, deadline, warning, config_snapshot, custom_message,
+                    maintenance=kind is FlowKind.MAINTENANCE,
                 ):
                     return
             elif not await self._run_save_countdown(
@@ -1873,7 +1908,9 @@ class AutoSaveManager:
             if not self._set_phase(generation, Phase.SAVING):
                 return
 
-            if custom_message is None and not await self._broadcast_async(
+            if kind is FlowKind.MAINTENANCE:
+                busy_template = "【维护停服】正在保存地图，请稍候……"
+            if (custom_message is None or kind is FlowKind.MAINTENANCE) and not await self._broadcast_async(
                 Broadcast(busy_template, RColor.aqua, bold=True), generation,
             ):
                 return
@@ -1882,6 +1919,12 @@ class AutoSaveManager:
                 config_snapshot.save_command,
                 generation,
             ):
+                return
+
+            if kind is FlowKind.MAINTENANCE and maintenance_source is not None:
+                await self._run_on_executor(lambda: self._enter_maintenance(
+                    maintenance_source, custom_message or "", generation=generation,
+                ))
                 return
 
             if kind is not FlowKind.SAVE:
@@ -1938,13 +1981,15 @@ class AutoSaveManager:
 
     async def _run_restart_countdown(
         self, generation: int, deadline: float, warning: int,
-        config: AutoSaveConfig, custom_message: Optional[str],
+        config: AutoSaveConfig, custom_message: Optional[str], *, maintenance: bool = False,
     ) -> bool:
         limit = warning
         first: Optional[int] = None
         while limit > 0:
             seconds = await self._run_on_executor(
-                lambda: self._restart_tick_sync(generation, deadline, limit, first, config, custom_message),
+                lambda: self._restart_tick_sync(
+                    generation, deadline, limit, first, config, custom_message, maintenance=maintenance,
+                ),
             )
             if seconds is None:
                 return False
@@ -1961,7 +2006,7 @@ class AutoSaveManager:
 
     def _restart_tick_sync(
         self, generation: int, deadline: float, limit: int, first: Optional[int],
-        config: AutoSaveConfig, custom_message: Optional[str],
+        config: AutoSaveConfig, custom_message: Optional[str], *, maintenance: bool = False,
     ) -> Optional[int]:
         # 执行器排队期间可能跨过整秒。在发送时取当前值，不补发过期数字。
         seconds = min(limit, math.ceil(deadline - time.monotonic()))
@@ -1971,12 +2016,14 @@ class AutoSaveManager:
         template = custom_message or (
             config.messages.restart_warning if first_tick else config.messages.restart_countdown
         )
+        if maintenance:
+            template = "【维护停服】服务器将在 {seconds} 秒后停止。"
         color = RColor.red if seconds <= 5 else RColor.gold if first_tick else RColor.yellow
         message = Broadcast(self._restart_template(template, seconds), color, bold=seconds <= 5)
         if not self._set_countdown(generation, seconds) or not self._broadcast_sync(message, generation):
             return None
         marker = first_tick or seconds == (first + 1) // 2
-        if config.restart_title and (marker or seconds <= RESTART_TITLE_FINAL_SECONDS):
+        if not maintenance and config.restart_title and (marker or seconds <= RESTART_TITLE_FINAL_SECONDS):
             self._send_restart_title(generation, seconds, custom_message)
         return seconds
 
