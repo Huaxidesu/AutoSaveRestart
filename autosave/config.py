@@ -2,13 +2,15 @@ from __future__ import annotations
 
 import re
 from copy import deepcopy
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
+from datetime import datetime, timedelta
 from typing import Any, Dict, List, Mapping, MutableMapping, Optional, Tuple
 
 
 CONFIG_FILE_NAME = "config.json"
 MIN_PERMISSION_LEVEL = 3
 MAX_PERMISSION_LEVEL = 4
+MAX_ANNOUNCEMENT_INTERVAL_SECONDS = 30 * 24 * 3600
 
 # 1.7.10 的 /save-all 没有 flush 参数（该参数自 1.13 起提供），默认值使用 save-all
 DEFAULT_SAVE_COMMAND = "save-all"
@@ -25,15 +27,18 @@ DEFAULT_BROADCAST_MODE = "say"
 # 配置文件中的说明条目。JSON 不支持注释，说明以独立字段随配置一起写入，
 # 每次保存都会重写为当前版本，因此修改本常量即可更新所有已部署实例的说明。
 CONFIG_NOTES: List[str] = [
-    "本文件由 AutoSaveRestart 插件自动生成；除标注「需重新加载插件」的项目外，保存后立即生效。",
+    "本文件由 AutoSaveRestart 插件自动生成。手动修改后须重新加载插件，管理指令的修改即时生效。",
     "保存间隔分钟：两次自动保存之间的间隔，单位分钟，最小 1，默认 30。",
-    "保存预警秒数：保存前多少秒向全服播报预警，0 表示不播报，默认 60；该值不得小于保存倒计时秒数。",
+    "保存预警秒数：自动保存的预警和默认重启倒计时的提前量，默认 60。0 表示关闭预警，该值不得小于保存倒计时秒数。",
     "保存倒计时秒数：保存前最后多少秒逐秒播报，0 表示不逐秒播报，默认 10。",
     "保存指令：执行保存时发送给服务端的指令。1.7.10 只有 save-all，没有 flush 参数。",
     "播报方式：say 表示执行原生 say 指令并用 § 颜色码，tellraw 表示使用 MCDR 富文本；1.7.10 推荐 say。",
     "崩溃守护：true 表示服务端进程退出（崩溃或执行 stop）后由插件自动拉起，false 表示不拉起。",
     "拉起延迟秒数：服务端退出后等待多少秒再拉起，0 表示立即拉起，默认 5。",
-    "定时重启间隔分钟：每隔多少分钟自动重启一次，0 表示关闭定时重启，默认 0。",
+    "定时重启间隔分钟：每隔多少分钟自动重启一次，0 表示关闭间隔重启，默认 0。",
+    "每日重启时刻：服务器本地时间 HH:MM，设定后优先于间隔重启，例如 01:00。留空关闭每日排期。",
+    "重启标题：true 在重启倒计时开始、过半及最后十秒显示屏幕标题。GTNH 需客户端启用 GTNHLib 标题渲染。",
+    "循环公告：设置间隔秒数和一行文字，间隔 0 或文字为空时停用。",
     "崩溃次数上限：统计窗口内异常退出达到该次数后暂停自动拉起，0 表示不限制，默认 3。",
     "崩溃统计窗口分钟：异常退出的统计窗口长度，单位分钟，默认 10。",
     "重启指令：自动重启时发送给服务端的指令，默认 stop。",
@@ -86,12 +91,9 @@ DEFAULT_MESSAGES: Dict[str, str] = {
     "阶段保存": "正在执行保存",
     "阶段重启": "正在执行重启",
     "阶段预约": "已预约，等待时间到达",
-    "重启预警": (
-        "【自动重启】服务器将在 {seconds} 秒后重启，"
-        "请提前离开危险区域并结束正在进行的操作。"
-    ),
-    "重启倒计时": "【自动重启】{seconds} 秒后重启。",
-    "正在重启": "【自动重启】正在保存并重启服务器，请稍候……",
+    "重启预警": "【计划重启】{seconds} 秒后重启，请稍后重连。",
+    "重启倒计时": "【计划重启】{seconds} 秒后重启，请稍后重连。",
+    "正在重启": "【计划重启】正在保存并重启服务器，请稍后重连。",
     "重启指令已发送": "【自动重启】重启指令已发送，服务器将自动拉起。",
     "手动重启开始": "【自动重启】已开始手动重启流程。",
     "预约播报": (
@@ -103,6 +105,7 @@ DEFAULT_MESSAGES: Dict[str, str] = {
         "【手动{action}】已预约，将在 {remaining} 后{action}；"
         "等待期间按剩余时间折半播报提醒。"
     ),
+    "预约重启已生效": "【计划重启】已预约，将在 {remaining} 后重启。{countdown_notice}",
     "已打断重启": "【自动重启】已打断本次自动重启：{reason}",
     "无可打断": "【自动重启】当前没有待执行的重启。",
     "打断原因": "{actor} 打断了本次重启",
@@ -150,6 +153,9 @@ DEFAULT_CONFIG: Dict[str, Any] = {
     "崩溃守护": True,
     "拉起延迟秒数": 5,
     "定时重启间隔分钟": 0,
+    "每日重启时刻": "",
+    "重启标题": False,
+    "循环公告": {"间隔秒数": 0, "文字": ""},
     "崩溃次数上限": 3,
     "崩溃统计窗口分钟": 10,
     "重启指令": DEFAULT_STOP_COMMAND,
@@ -203,6 +209,7 @@ MESSAGE_KEYS: Dict[str, str] = {
     "schedule_announce": "预约播报",
     "schedule_tick": "预约提醒",
     "schedule_confirmed": "预约已生效",
+    "schedule_restart_confirmed": "预约重启已生效",
     "manual_shutdown_started": "手动关服开始",
     "shutdown_warning": "关服预警",
     "shutdown_countdown": "关服倒计时",
@@ -288,6 +295,7 @@ class MessageConfig:
     schedule_announce: str
     schedule_tick: str
     schedule_confirmed: str
+    schedule_restart_confirmed: str
     manual_shutdown_started: str
     shutdown_warning: str
     shutdown_countdown: str
@@ -328,7 +336,7 @@ class RestartConfig:
     自动重启相关设置。
 
     guard 为崩溃守护总开关：开启后服务端进程退出时由插件重新拉起，
-    这也是定时重启能够完成闭环的前提。interval_minutes 为 0 时关闭定时重启。
+    每日时刻优先于间隔模式，两者都未设置时关闭定时重启。
     """
 
     guard: bool
@@ -337,6 +345,7 @@ class RestartConfig:
     crash_limit: int
     crash_window_minutes: int
     stop_command: str
+    daily_at: Optional[Tuple[int, int]] = None
 
     @property
     def interval_seconds(self) -> int:
@@ -348,17 +357,44 @@ class RestartConfig:
 
     @property
     def timed_restart_enabled(self) -> bool:
-        return self.interval_minutes > 0
+        return self.daily_at is not None or self.interval_minutes > 0
+
+    def seconds_until_next(self, now: datetime) -> float:
+        if self.daily_at is None:
+            return self.interval_seconds
+        hour, minute = self.daily_at
+        target = now.replace(hour=hour, minute=minute, second=0, microsecond=0)
+        if target <= now:
+            target += timedelta(days=1)
+        return (target - now).total_seconds()
 
     def to_dict(self) -> Dict[str, Any]:
         return {
             "崩溃守护": self.guard,
             "拉起延迟秒数": self.delay_seconds,
             "定时重启间隔分钟": self.interval_minutes,
+            "每日重启时刻": "" if self.daily_at is None else "%02d:%02d" % self.daily_at,
             "崩溃次数上限": self.crash_limit,
             "崩溃统计窗口分钟": self.crash_window_minutes,
             "重启指令": self.stop_command,
         }
+
+
+@dataclass(frozen=True)
+class AnnouncementConfig:
+    interval_seconds: int = 0
+    text: str = ""
+
+    @property
+    def enabled(self) -> bool:
+        return self.interval_seconds > 0 and bool(self.text)
+
+    def to_dict(self) -> Dict[str, Any]:
+        return {"间隔秒数": self.interval_seconds, "文字": self.text}
+
+
+def normalize_announcement_text(value: Any) -> str:
+    return " ".join(value.splitlines()).strip() if isinstance(value, str) else ""
 
 
 @dataclass(frozen=True)
@@ -373,6 +409,8 @@ class AutoSaveConfig:
     permission_level: int
     restart: RestartConfig
     messages: MessageConfig
+    restart_title: bool = False
+    announcement: AnnouncementConfig = AnnouncementConfig()
 
     @property
     def interval_seconds(self) -> int:
@@ -394,6 +432,8 @@ class AutoSaveConfig:
             "保存倒计时秒数": self.countdown_seconds,
             "保存指令": self.save_command,
             "播报方式": self.broadcast_mode,
+            "重启标题": self.restart_title,
+            "循环公告": self.announcement.to_dict(),
         }
         payload.update(self.restart.to_dict())
         payload.update(
@@ -407,18 +447,7 @@ class AutoSaveConfig:
         return payload
 
     def with_interval_minutes(self, minutes: int) -> AutoSaveConfig:
-        return AutoSaveConfig(
-            interval_minutes=minutes,
-            warning_seconds=self.warning_seconds,
-            countdown_seconds=self.countdown_seconds,
-            save_command=self.save_command,
-            broadcast_mode=self.broadcast_mode,
-            command_root=self.command_root,
-            command_aliases=self.command_aliases,
-            permission_level=self.permission_level,
-            restart=self.restart,
-            messages=self.messages,
-        )
+        return replace(self, interval_minutes=minutes)
 
 
 def default_config_dict() -> Dict[str, Any]:
@@ -534,6 +563,19 @@ def parse_config(raw: Mapping[str, Any]) -> Tuple[AutoSaveConfig, bool]:
     restart, value_changed = _read_restart(working, warning_seconds)
     changed = changed or value_changed
 
+    restart_title, value_changed = _read_bool(working, "重启标题", False)
+    changed = changed or value_changed
+
+    raw_announcement = working["循环公告"]
+    announcement_interval, value_changed = _read_int(
+        raw_announcement, "间隔秒数", 0, minimum=0,
+        maximum=MAX_ANNOUNCEMENT_INTERVAL_SECONDS,
+    )
+    changed = changed or value_changed
+    announcement = AnnouncementConfig(
+        announcement_interval, normalize_announcement_text(raw_announcement["文字"]),
+    )
+
     command_root, value_changed = _read_command_literal(
         working,
         "主指令",
@@ -585,6 +627,8 @@ def parse_config(raw: Mapping[str, Any]) -> Tuple[AutoSaveConfig, bool]:
         permission_level=permission_level,
         restart=restart,
         messages=messages,
+        restart_title=restart_title,
+        announcement=announcement,
     )
 
     if config.to_dict() != working:
@@ -723,6 +767,15 @@ def _read_restart(
     )
     changed = changed or value_changed
 
+    raw_daily_at = data.get("每日重启时刻")
+    daily_at = None
+    if isinstance(raw_daily_at, str):
+        match = re.fullmatch(r"([0-9]{1,2}):([0-9]{1,2})", raw_daily_at.strip())
+        if match is not None:
+            hour, minute = map(int, match.groups())
+            if hour < 24 and minute < 60:
+                daily_at = (hour, minute)
+
     # 定时重启必须留出完整的预警与倒计时时间，否则预警会在流程开始时立即触发。
     minimum_restart_minutes = max(1, (warning_seconds + 59) // 60)
     if 0 < interval_minutes < minimum_restart_minutes:
@@ -763,6 +816,7 @@ def _read_restart(
         crash_limit=crash_limit,
         crash_window_minutes=crash_window_minutes,
         stop_command=stop_command,
+        daily_at=daily_at,
     )
     return restart, changed
 

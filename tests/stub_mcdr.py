@@ -146,6 +146,9 @@ class FakeServer:
     def is_server_running(self) -> bool:
         return self.running
 
+    def is_server_startup(self) -> bool:
+        return self.running
+
     def set_exit_after_stop_flag(self, flag_value: bool) -> None:
         self.exit_after_stop = flag_value
 
@@ -203,8 +206,11 @@ class FakeServer:
         return dict(default_config)
 
     async def _drain_loop(self) -> None:
-        await asyncio.sleep(0)
-        await asyncio.sleep(0)
+        current = asyncio.current_task()
+        tasks = [task for task in asyncio.all_tasks() if task is not current]
+        for task in tasks:
+            task.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
 
     def close(self) -> None:
         drain_future = asyncio.run_coroutine_threadsafe(
@@ -218,6 +224,7 @@ class FakeServer:
 
         self._loop.call_soon_threadsafe(self._loop.stop)
         self._loop_thread.join(timeout=2)
+        self._loop.close()
         self._executor.shutdown(wait=True, cancel_futures=True)
 
 

@@ -1,13 +1,15 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import math
 import re
 import threading
 import time
 from collections import deque
 from concurrent.futures import Future
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
+from datetime import datetime, timedelta
 from enum import Enum
 from typing import Any, Callable, Deque, Dict, Optional, Set, Tuple, TypeVar, Union
 
@@ -25,8 +27,10 @@ from mcdreforged.api.all import (
 
 from .config import (
     CONFIG_FILE_NAME,
+    AnnouncementConfig,
     AutoSaveConfig,
     default_config_dict,
+    normalize_announcement_text,
     parse_config,
 )
 
@@ -59,6 +63,10 @@ STARTUP_FAILURE_LIMIT = 2
 # server.start() 会因绑定失败而返回 False，短间隔重试可覆盖该窗口。
 RESTART_START_ATTEMPTS = 3
 RESTART_RETRY_INTERVAL_SECONDS = 5.0
+RESTART_TITLE_FINAL_SECONDS = 10
+RESTART_APPOINTMENT_COUNTDOWN_SECONDS = 5 * 60
+_RESTART_MESSAGE_OPTION = re.compile(r"(?:^|\s)--message(?=\s|$)")
+_PLAYER_NAME = re.compile(r"[A-Za-z0-9_]{1,16}")
 
 # 单次延后允许的最大时长，避免误输入把重启推到数月之后。
 MAX_DELAY_SECONDS = 30 * 24 * 3600
@@ -106,7 +114,7 @@ _DURATION_FACTORS: Dict[str, int] = {
 
 HELP_LINES: Tuple[str, ...] = (
     "===== AutoSaveRestart 使用说明 =====",
-    "本插件负责两件事：按间隔自动保存地图；在服务端退出后自动拉起，并按设定周期重启。",
+    "本插件支持自动保存、定时重启、崩溃守护、维护停服和循环公告。",
     "",
     "【保存】",
     "{root}                查看当前状态（保存排期、重启排期、崩溃守护）",
@@ -115,21 +123,27 @@ HELP_LINES: Tuple[str, ...] = (
     "{root} set <分钟>      修改自动保存间隔并写回配置文件，最小 1 分钟",
     "",
     "【重启】",
-    "{root} restart        立即执行一次重启流程：保存 → 倒计时 → 停止服务端 → 自动拉起",
-    "{root} restart <时长> 预约重启：先播报，等待期间按剩余时间折半提醒，到点后重启",
+    "{root} restart        开始逐秒重启倒计时，到点保存并重启 Minecraft",
+    "{root} restart <时长> [--message 文字]  预约重启，最后至多 5 分钟每秒播报",
     "{root} interrupt      打断本次自动重启；若正在等待拉起，则取消本次拉起",
     "{root} delay <时长>    把下一次自动重启往后推，支持 30m、2h、90s、1h30m、1h30m15s",
     "{root} guard on       开启崩溃守护并清零崩溃计数",
     "{root} guard off      关闭崩溃守护，服务端停止后不再自动拉起",
-    "{root} start          手动启动服务端进程，服务端已停止时使用",
+    "{root} maintenance    正常停止 Minecraft，保留 MCDR 并暂停自动拉起",
+    "{root} start          立即启动已停止的 Minecraft，启动完成后结束维护",
     "{root} shutdown       关闭崩溃守护并立即关服，之后不会自动拉起",
     "{root} shutdown <时长> 预约关服：先播报并按折半节奏提醒，到点后保存并关服",
     "",
+    "【循环公告】",
+    "{root} announce              查看循环公告",
+    "{root} announce set <时长> <文字>  设置一条循环公告，例如 5s 欢迎加入服务器",
+    "{root} announce off          关闭循环公告并保存配置",
+    "",
     "【预约播报】",
     "restart 与 shutdown 带上时长后不会立即执行，而是进入预约等待。",
-    "开始时播报一条发起提示，随后在剩余时间减半时各播报一次，",
-    "例如 30m 依次在剩余 30 分、15 分、7 分 30 秒、3 分 45 秒、1 分 52 秒时提醒。",
-    "剩余时间降到预警时长后转入正式流程：保存 → 倒计时 → 停止服务端。",
+    "长时预约重启先发一条通知，可按剩余时间折半提醒，最后 5 分钟每秒播报。",
+    "--message 可覆盖本次重启的聊天播报，{seconds} 会替换为剩余秒数。",
+    "预约关服仍按原有预警与倒计时配置执行。",
     "预约期间仍按「保存间隔分钟」自动保存，避免长时间等待丢失进度。",
     "预约等待可用 cancel 或 interrupt 取消。",
     "",
@@ -139,11 +153,11 @@ HELP_LINES: Tuple[str, ...] = (
     "示例：restart 2h、restart 45m、restart 1h30m、shutdown 30m、delay 90s。",
     "",
     "【自动重启规则】",
-    "崩溃守护开启时，服务端进程退出（崩溃、控制台 stop、定时重启）后都会在「拉起延迟秒数」之后重新拉起。",
-    "只有执行 shutdown 或 guard off 关闭守护后，停止服务端才不会自动拉起。",
+    "崩溃守护开启时，服务端崩溃或控制台执行 stop 后会自动拉起。计划内重启不依赖守护开关。",
+    "执行 maintenance 后，请在 MCDR 控制台执行 start 结束维护。shutdown 会关闭 Minecraft 和 MCDR。",
     "「崩溃统计窗口分钟」内异常退出达到「崩溃次数上限」时自动拉起暂停，需执行 guard on 恢复。",
     "服务端在启动阶段（未输出 Done）退出属于启动失败，连续 2 次后同样暂停拉起。",
-    "未启用定时重启（定时重启间隔分钟为 0）时，delay 表示从当前时刻起算，在该时长后自动重启一次。",
+    "未设置每日重启时刻且间隔为 0 时，delay 会从当前时刻起预约一次重启。",
     "",
     "【配置文件】",
     "config/autosave/config.json，配置项全部为中文，文件内「配置说明」逐项写明用途与取值范围。",
@@ -227,6 +241,12 @@ class FlowKind(Enum):
     SHUTDOWN = "shutdown"
 
 
+class StopIntent(Enum):
+    RESTART = "restart"
+    SHUTDOWN = "shutdown"
+    MAINTENANCE = "maintenance"
+
+
 class AutoSaveManager:
     server: PluginServerInterface
     config: AutoSaveConfig
@@ -235,6 +255,8 @@ class AutoSaveManager:
         self,
         server: PluginServerInterface,
         config: AutoSaveConfig,
+        *,
+        maintenance_state: Tuple[bool, bool, bool, bool] = (False, False, False, False),
     ) -> None:
         self.server = server
         self.config = config
@@ -262,38 +284,62 @@ class AutoSaveManager:
         self._crash_times: Deque[float] = deque()
         self._last_return_code: Optional[int] = None
         self._awaiting_startup: bool = False
-        self._restart_dispatched: bool = False
+        self._pending_stop: Optional[StopIntent] = None
+        self._restart_title_generation: Optional[int] = None
+        self._online_players: Dict[str, str] = {}
+        self._restart_title_players: Set[str] = set()
 
-        # 守护拉起使用独立线程等待延迟，便于被 interrupt 打断。
-        self._restart_cancel: threading.Event = threading.Event()
-        self._restart_thread: Optional[threading.Thread] = None
+        # 拉起与公告各有失效标记，与保存和重启倒计时互不影响。
+        self._restart_generation = 0
         self._restart_deadline: Optional[float] = None
+        self._announcement_generation = 0
+        (
+            self._maintenance, self._maintenance_starting,
+            stopping_for_maintenance, self._maintenance_start_queued,
+        ) = maintenance_state
+        if stopping_for_maintenance:
+            self._pending_stop = StopIntent.MAINTENANCE
 
     # ------------------------------------------------------------------
     # 生命周期
     # ------------------------------------------------------------------
 
+    def _compute_next_restart_at(self, now: float, *, skip_through: Optional[float] = None) -> Optional[float]:
+        restart = self.config.restart
+        if not restart.timed_restart_enabled:
+            return None
+        base = now
+        if restart.daily_at is not None and skip_through is not None:
+            # 取消每日重启时，即使尚未到点，也要跳过已取消的日期。
+            base = max(now, skip_through + 1)
+        local_time = datetime.now() + timedelta(seconds=base - now)
+        return base + restart.seconds_until_next(local_time)
+
+    def maintenance_state(self) -> Tuple[bool, bool, bool, bool]:
+        with self._lock:
+            return (
+                self._maintenance, self._maintenance_starting,
+                self._pending_stop is StopIntent.MAINTENANCE, self._maintenance_start_queued,
+            )
+
     def start(self) -> None:
         self._register_commands()
-        self._apply_exit_flag()
-        now = time.monotonic()
-        with self._lock:
-            self._next_auto_save_at = now + self.config.interval_seconds
-            self._next_restart_at = (
-                now + self.config.restart.interval_seconds
-                if self.config.restart.timed_restart_enabled
-                else None
-            )
-            self._schedule_auto_cycle_locked()
+        if self.server.is_server_startup():
+            self.handle_server_startup()
+        else:
+            with self._lock:
+                self._awaiting_startup = True
+            self._apply_exit_flag()
         self.server.logger.info(
             "AutoSaveRestart loaded: interval=%d min, warning=%d s, "
             "countdown=%d s, guard=%s, restart_interval=%d min, "
-            "broadcast=%s, save_command=%r",
+            "daily_restart=%s, broadcast=%s, save_command=%r",
             self.config.interval_minutes,
             self.config.warning_seconds,
             self.config.countdown_seconds,
             self._guard_enabled,
             self.config.restart.interval_minutes,
+            self.config.restart.to_dict()["每日重启时刻"],
             self.config.broadcast_mode,
             self.config.save_command,
         )
@@ -315,17 +361,14 @@ class AutoSaveManager:
             self._current_flow_save_at = None
             self._cancel_reason = None
             self._cancel_requested = True
-            restart_thread = self._restart_thread
-            self._restart_thread = None
-            self._restart_cancel.set()
+            self._cancel_guard_restart_locked()
+            self._announcement_generation += 1
 
         # 周期协程不取消：取消不会停止协程，反而会让它在正常结束时触发
         # InvalidStateError，协程自身会在一个轮询间隔内检测到卸载标志后退出。
-        # 同步执行器任务必须取消，否则等待它们的协程要等到超时才结束。
+        # 仅取消本插件持有的桥接 future，立即唤醒正在等待的协程。
         for future in executor_futures:
             future.cancel()
-        if restart_thread is not None:
-            restart_thread.join(timeout=2)
 
         self.server.logger.info(
             "AutoSaveRestart unloaded; pending coroutines will exit shortly"
@@ -347,18 +390,42 @@ class AutoSaveManager:
                     "auto restart requires an outer restart loop"
                 )
             return
-        setter(not self._guard_enabled)
+        with self._lock:
+            keep_alive = (
+                self._guard_enabled or self._maintenance
+                or self._pending_stop is StopIntent.RESTART
+            )
+        setter(not keep_alive)
 
     # ------------------------------------------------------------------
     # MCDR 事件
     # ------------------------------------------------------------------
+
+    def online_players(self) -> Tuple[str, ...]:
+        with self._lock:
+            return tuple(self._online_players.values())
+
+    def handle_player_joined(self, player: str) -> None:
+        if _PLAYER_NAME.fullmatch(player) is None:
+            return
+        with self._lock:
+            if not self._shutdown:
+                self._online_players[player.lower()] = player
+
+    def handle_player_left(self, player: str) -> None:
+        with self._lock:
+            key = player.lower()
+            self._online_players.pop(key, None)
+            self._restart_title_players.discard(key)
 
     def handle_server_start(self) -> None:
         with self._lock:
             if self._shutdown:
                 return
             self._startup_done = False
-            self._restart_dispatched = False
+            self._awaiting_startup = True
+            self._pending_stop = None
+            self._announcement_generation += 1
         self._apply_exit_flag()
 
     def handle_server_startup(self) -> None:
@@ -368,15 +435,16 @@ class AutoSaveManager:
                 return
             self._startup_done = True
             self._startup_failures = 0
-            self._next_auto_save_at = now + self.config.interval_seconds
-            if self.config.restart.timed_restart_enabled:
-                self._next_restart_at = (
-                    now + self.config.restart.interval_seconds
-                )
-            else:
-                self._next_restart_at = None
-            self._awaiting_startup = False
-            self._schedule_auto_cycle_locked()
+            if self._maintenance_starting:
+                self._maintenance = self._maintenance_starting = False
+            if not self._maintenance:
+                self._next_auto_save_at = now + self.config.interval_seconds
+                self._next_restart_at = self._compute_next_restart_at(now)
+                self._awaiting_startup = False
+                if not self._flow_active:
+                    self._schedule_auto_cycle_locked()
+                self._refresh_announcement_locked()
+        self._apply_exit_flag()
 
     def handle_server_stop(self, return_code: int) -> None:
         now = time.monotonic()
@@ -385,12 +453,33 @@ class AutoSaveManager:
                 return
 
             self._last_return_code = return_code
+            self._online_players.clear()
+            self._restart_title_players.clear()
+            self._restart_title_generation = None
+            stop_intent = self._pending_stop
+            self._pending_stop = None
+            self._announcement_generation += 1
             started = self._startup_done
             self._startup_done = False
             self._abort_flow_locked()
             self._next_auto_save_at = None
             self._next_restart_at = None
             self._awaiting_startup = True
+
+            if self._maintenance:
+                self._maintenance_starting = self._maintenance_start_queued
+                self._maintenance_start_queued = False
+                self.server.logger.info("Maintenance hold: Minecraft stopped (code=%s)", return_code)
+                if self._maintenance_starting:
+                    task = self.server.schedule_task(lambda: self._start_now(None))
+                    task.add_done_callback(self._on_cycle_done)
+                return
+
+            if stop_intent is StopIntent.SHUTDOWN:
+                return
+            if stop_intent is StopIntent.RESTART:
+                self._schedule_guard_restart_locked(self.config.restart.delay_seconds, deliberate=True)
+                return
 
             if not self._guard_enabled:
                 self.server.logger.info(
@@ -411,9 +500,7 @@ class AutoSaveManager:
             if self._record_exit_locked(started, return_code, now):
                 return
 
-            delay = self.config.restart.delay_seconds
-
-        self._schedule_guard_restart(delay)
+            self._schedule_guard_restart_locked(self.config.restart.delay_seconds)
 
     def _record_exit_locked(
         self,
@@ -464,57 +551,62 @@ class AutoSaveManager:
 
         return False
 
-    def _schedule_guard_restart(self, delay_seconds: int) -> None:
-        self._restart_cancel.clear()
-        self._restart_deadline = time.monotonic() + max(0, delay_seconds)
-        thread = threading.Thread(
-            target=self._guard_restart_worker,
-            name="AutoSaveRestart-Guard",
-            daemon=True,
+    def _cancel_guard_restart_locked(self) -> None:
+        self._restart_generation += 1
+        self._restart_deadline = None
+
+    def _schedule_guard_restart_locked(self, delay_seconds: int, *, deliberate: bool = False) -> None:
+        self._restart_generation += 1
+        deadline = time.monotonic() + delay_seconds
+        self._restart_deadline = deadline
+        future = self.server.schedule_task(
+            self._guard_restart_worker(self._restart_generation, deadline, deliberate)
         )
-        with self._lock:
-            if self._shutdown:
-                return
-            self._restart_thread = thread
-        thread.start()
+        future.add_done_callback(self._on_cycle_done)
 
-    def _guard_restart_worker(self) -> None:
-        with self._lock:
-            deadline = self._restart_deadline
-        wait_seconds = 0.0 if deadline is None else deadline - time.monotonic()
-        if wait_seconds > 0 and self._restart_cancel.wait(wait_seconds):
-            self.server.logger.info(
-                "Scheduled server restart was interrupted"
-            )
-            return
-
-        attempts = 0
-        while attempts < RESTART_START_ATTEMPTS:
+    async def _guard_restart_worker(self, generation: int, deadline: float, deliberate: bool) -> None:
+        def active() -> bool:
             with self._lock:
-                if (
-                    self._shutdown
-                    or not self._guard_enabled
-                    or self._guard_halted
-                ):
-                    return
-            if self.server.start():
-                self.server.logger.info(
-                    "Server restarted by crash guard (attempt %d)",
-                    attempts + 1,
+                return (
+                    not self._shutdown and not self._maintenance
+                    and generation == self._restart_generation
+                    and (deliberate or (self._guard_enabled and not self._guard_halted))
                 )
-                return
-            attempts += 1
-            if attempts < RESTART_START_ATTEMPTS:
-                if self._restart_cancel.wait(
-                    RESTART_RETRY_INTERVAL_SECONDS
-                ):
-                    return
 
-        self.server.logger.error(
-            "Failed to start the server after %d attempts; "
-            "auto restart abandoned",
-            RESTART_START_ATTEMPTS,
-        )
+        def try_start() -> Optional[bool]:
+            # 与维护及手动启动使用同一同步执行器，检查和启动之间不会插入这些指令。
+            if not active() or self.server.is_server_running():
+                return None
+            return self.server.start()
+
+        try:
+            for attempt in range(1, RESTART_START_ATTEMPTS + 1):
+                if not await self._wait_until(deadline, active):
+                    return
+                started = await self._run_on_executor(try_start)
+                if started is None:
+                    return
+                if started:
+                    self.server.logger.info("Minecraft restart started (attempt %d)", attempt)
+                    return
+                deadline = time.monotonic() + RESTART_RETRY_INTERVAL_SECONDS
+                with self._lock:
+                    if generation == self._restart_generation:
+                        self._restart_deadline = deadline
+            self.server.logger.error("Minecraft restart failed after %d attempts", RESTART_START_ATTEMPTS)
+        finally:
+            with self._lock:
+                if generation == self._restart_generation:
+                    self._restart_deadline = None
+
+    @staticmethod
+    async def _wait_until(deadline: float, active: Callable[[], bool]) -> bool:
+        while active():
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                return True
+            await asyncio.sleep(min(remaining, SHUTDOWN_POLL_INTERVAL_SECONDS))
+        return False
 
     # ------------------------------------------------------------------
     # 指令注册
@@ -571,7 +663,14 @@ class AutoSaveManager:
             .then(Literal("on").runs(self._command_guard_on))
             .then(Literal("off").runs(self._command_guard_off))
         )
+        root.then(Literal("maintenance").runs(self._command_maintenance))
         root.then(Literal("start").runs(self._command_start))
+        root.then(
+            Literal("announce")
+            .runs(self._command_announce_status)
+            .then(Literal("set").then(GreedyText("announcement").runs(self._command_announce_set)))
+            .then(Literal("off").runs(self._command_announce_off))
+        )
         root.then(
             Literal("shutdown")
             .runs(self._command_shutdown)
@@ -609,10 +708,21 @@ class AutoSaveManager:
             guard_halted = self._guard_halted
             crash_count = len(self._crash_times)
             last_return_code = self._last_return_code
-            restart_pending = (
-                self._restart_thread is not None
-                and self._restart_thread.is_alive()
-            )
+            restart_deadline = self._restart_deadline
+            restart_pending = restart_deadline is not None
+            maintenance = self._maintenance
+            maintenance_starting = self._maintenance_starting
+            stopping_for_maintenance = self._pending_stop is StopIntent.MAINTENANCE
+
+        if maintenance:
+            if maintenance_starting:
+                detail = "正在启动 Minecraft，等待启动完成。"
+            elif stopping_for_maintenance or self.server.is_server_running():
+                detail = "正在等待 Minecraft 停止。"
+            else:
+                detail = f"Minecraft 已停止。请在 MCDR 控制台执行 {self.config.command_root} start 启动。"
+            source.reply(self._styled_text("【维护停服】" + detail, RColor.gold))
+            return
 
         source.reply(
             self._styled_text(
@@ -686,7 +796,7 @@ class AutoSaveManager:
                 self._styled_text(
                     self._format_message(
                         self.config.messages.status_restart_next,
-                        remaining=self._remaining_text(self._restart_deadline),
+                        remaining=self._remaining_text(restart_deadline),
                     ),
                     RColor.red,
                 )
@@ -774,10 +884,21 @@ class AutoSaveManager:
         source: CommandSource,
         context: Optional[Dict[str, Any]] = None,
     ) -> None:
+        args = (context or {}).get("duration", "")
+        option = _RESTART_MESSAGE_OPTION.search(args) if isinstance(args, str) else None
+        custom_message = None
+        if option is not None:
+            custom_message = normalize_announcement_text(args[option.end():])
+            if not custom_message:
+                source.reply(self._styled_text("请输入 --message 后的播报文字。", RColor.red))
+                return
+            duration = args[:option.start()].strip()
+            context = {"duration": duration} if duration else None
+
         delay_seconds = self._resolve_delay_seconds(source, context)
         if delay_seconds is None:
             return
-        self._start_manual_flow(source, FlowKind.RESTART, delay_seconds)
+        self._start_manual_flow(source, FlowKind.RESTART, delay_seconds, custom_message=custom_message)
 
     def _resolve_delay_seconds(
         self,
@@ -816,6 +937,8 @@ class AutoSaveManager:
         source: CommandSource,
         kind: FlowKind,
         delay_seconds: int = 0,
+        *,
+        custom_message: Optional[str] = None,
     ) -> None:
         if not self.server.is_server_running():
             message = (
@@ -828,6 +951,12 @@ class AutoSaveManager:
 
         with self._lock:
             if self._shutdown:
+                return
+            if self._maintenance:
+                source.reply(self._styled_text("维护停服期间无法开始此流程。", RColor.red))
+                return
+            if self._pending_stop is not None:
+                source.reply(self._styled_text("Minecraft 正在停服，无法开始新流程。", RColor.yellow))
                 return
             if self._flow_active:
                 source.reply(
@@ -843,7 +972,6 @@ class AutoSaveManager:
             generation = self._generation
             self._flow_active = True
             self._flow_kind = kind
-            self._restart_dispatched = False
             self._countdown_remaining = 0
             self._next_auto_save_at = None
             self._cancel_reason = None
@@ -851,15 +979,13 @@ class AutoSaveManager:
 
             now = time.monotonic()
             if delay_seconds > 0:
-                # 预约流程：等待期间保持流程占用状态，由折半播报协程推进。
+                # 预约等待期间占用流程，重启与关服各自执行对应的播报策略。
                 self._phase = Phase.SCHEDULED
-                self._current_flow_save_at = now + delay_seconds
+                deadline = now + delay_seconds
+                self._current_flow_save_at = deadline
                 future = self.server.schedule_task(
                     self._delayed_manual_cycle(
-                        generation,
-                        kind,
-                        delay_seconds,
-                        self._actor_name(source),
+                        generation, kind, delay_seconds, deadline, self._actor_name(source), custom_message,
                     )
                 )
             else:
@@ -868,23 +994,28 @@ class AutoSaveManager:
                     now + self.config.warning_seconds
                 )
                 future = self.server.schedule_task(
-                    self._manual_cycle(generation, kind)
+                    self._run_save_flow(
+                        generation, kind, deadline=self._current_flow_save_at, custom_message=custom_message,
+                    )
                 )
             self._cycle_future = future
             future.add_done_callback(self._on_cycle_done)
 
         if delay_seconds > 0:
-            source.reply(
-                self._styled_text(
-                    self._format_message(
-                        self.config.messages.schedule_confirmed,
-                        action=self._flow_action_text(kind),
-                        remaining=self._format_duration(delay_seconds),
-                    ),
-                    RColor.green,
-                    bold=True,
+            remaining = self._format_duration(delay_seconds)
+            if kind is FlowKind.RESTART:
+                notice = (
+                    "最后 5 分钟逐秒播报。" if delay_seconds > RESTART_APPOINTMENT_COUNTDOWN_SECONDS
+                    else "从现在开始逐秒播报。"
                 )
-            )
+                message = self._format_message(
+                    self.config.messages.schedule_restart_confirmed, remaining=remaining, countdown_notice=notice,
+                )
+            else:
+                message = self._format_message(
+                    self.config.messages.schedule_confirmed, action=self._flow_action_text(kind), remaining=remaining,
+                )
+            source.reply(self._styled_text(message, RColor.green, bold=True))
             return
 
         source.reply(
@@ -949,14 +1080,7 @@ class AutoSaveManager:
                 self._generation += 1
                 self._cycle_future = None
                 now = time.monotonic()
-                if self.config.restart.timed_restart_enabled:
-                    self._next_restart_at = (
-                        now + self.config.restart.interval_seconds
-                    )
-                else:
-                    # 定时重启未启用时，_next_restart_at 是 delay 产生的一次性预约，
-                    # 打断就该清空；否则下面的重排会立刻把它捡回来，等于没打断。
-                    self._next_restart_at = None
+                self._next_restart_at = self._compute_next_restart_at(now, skip_through=self._next_restart_at)
                 if self._next_auto_save_at is None:
                     self._next_auto_save_at = (
                         now + self.config.interval_seconds
@@ -964,11 +1088,8 @@ class AutoSaveManager:
                 self._schedule_auto_cycle_locked()
                 acted = True
 
-            if (
-                self._restart_thread is not None
-                and self._restart_thread.is_alive()
-            ):
-                self._restart_cancel.set()
+            if self._restart_deadline is not None:
+                self._cancel_guard_restart_locked()
                 acted = True
 
         if not acted:
@@ -1176,32 +1297,66 @@ class AutoSaveManager:
             )
         )
 
-    def _command_start(self, source: CommandSource) -> None:
-        if self.server.is_server_running():
-            source.reply(
-                self._styled_text(
-                    self.config.messages.server_already_running,
-                    RColor.yellow,
-                )
-            )
-            return
+    def _command_maintenance(self, source: CommandSource) -> None:
+        with self._lock:
+            if self._shutdown:
+                return
+            if self._maintenance and not self._maintenance_starting:
+                source.reply(self._styled_text("已处于维护停服状态。", RColor.yellow))
+                return
+            self._maintenance = True
+            self._maintenance_starting = self._maintenance_start_queued = False
+            server_running = self.server.is_server_running()
+            if server_running or self._pending_stop is not None:
+                self._pending_stop = StopIntent.MAINTENANCE
+            self._abort_flow_locked()
+            self._cancel_guard_restart_locked()
+            self._announcement_generation += 1
+            self._next_auto_save_at = None
+            self._next_restart_at = None
+            self._awaiting_startup = True
 
-        # 取消可能仍在等待的守护拉起，避免同时发起两次启动。
-        self._restart_cancel.set()
-        if self.server.start():
-            source.reply(
-                self._styled_text(
-                    self.config.messages.start_requested,
-                    RColor.aqua,
-                )
-            )
+        self._apply_exit_flag()
+        if server_running:
+            self.server.stop()
+        source.reply(self._styled_text(
+            "已进入维护停服。Minecraft 停止后，请在 MCDR 控制台执行 "
+            f"{self.config.command_root} start 立即启动。",
+            RColor.gold,
+        ))
+
+    def _command_start(self, source: CommandSource) -> None:
+        with self._lock:
+            if self._shutdown:
+                return
+            if self._pending_stop is StopIntent.MAINTENANCE:
+                self._maintenance_start_queued = True
+                source.reply(self._styled_text("已登记启动，待本次维护停服确认后立即启动。", RColor.aqua))
+                return
+            if self._pending_stop is not None or self.server.is_server_running() or self._maintenance_starting:
+                source.reply(self._styled_text(self.config.messages.server_already_running, RColor.yellow))
+                return
+            self._cancel_guard_restart_locked()
+            self._maintenance_starting = self._maintenance
+        self._start_now(source)
+
+    def _start_now(self, source: Optional[CommandSource]) -> None:
+        with self._lock:
+            if self._shutdown or (source is None and not self._maintenance_starting):
+                return
+        started = self.server.start()
+        if started:
+            self._apply_exit_flag()
         else:
-            source.reply(
-                self._styled_text(
-                    self.config.messages.start_failed,
-                    RColor.red,
-                )
-            )
+            with self._lock:
+                self._maintenance_starting = False
+        message = self.config.messages.start_requested if started else self.config.messages.start_failed
+        if source is not None:
+            source.reply(self._styled_text(message, RColor.aqua if started else RColor.red))
+        elif started:
+            self.server.logger.info("Minecraft start requested after maintenance stop")
+        else:
+            self.server.logger.error("Minecraft failed to start; maintenance hold retained")
 
     def _command_shutdown(
         self,
@@ -1225,7 +1380,11 @@ class AutoSaveManager:
             if self._shutdown:
                 return
             self._guard_enabled = False
-            self._restart_cancel.set()
+            self._maintenance = self._maintenance_starting = self._maintenance_start_queued = False
+            self._pending_stop = StopIntent.SHUTDOWN
+            self._abort_flow_locked()
+            self._cancel_guard_restart_locked()
+            self._announcement_generation += 1
         self._apply_exit_flag()
 
         if self.server.is_server_running():
@@ -1240,6 +1399,85 @@ class AutoSaveManager:
                 bold=True,
             )
         )
+
+    # ------------------------------------------------------------------
+    # 循环公告
+    # ------------------------------------------------------------------
+
+    def _command_announce_status(self, source: CommandSource) -> None:
+        announcement = self.config.announcement
+        if announcement.enabled:
+            interval = self._format_duration(announcement.interval_seconds)
+            text = f"循环公告每 {interval} 发送一次：{announcement.text}"
+        else:
+            text = "循环公告未启用。"
+        source.reply(self._styled_text(text, RColor.aqua))
+
+    def _command_announce_set(self, source: CommandSource, context: Dict[str, Any]) -> None:
+        parts = context["announcement"].split(maxsplit=1)
+        seconds = parse_duration(parts[0]) if parts else None
+        text = normalize_announcement_text(parts[1]) if len(parts) == 2 else ""
+        if seconds is None or not text:
+            source.reply(self._styled_text(
+                f"请执行 {self.config.command_root} announce set <时长> <文字>，例如 1m 欢迎加入服务器。",
+                RColor.red,
+            ))
+            return
+        self._update_announcement(source, AnnouncementConfig(seconds, text))
+
+    def _command_announce_off(self, source: CommandSource) -> None:
+        self._update_announcement(source, AnnouncementConfig())
+
+    def _update_announcement(self, source: CommandSource, announcement: AnnouncementConfig) -> None:
+        new_config = replace(self.config, announcement=announcement)
+        try:
+            self.server.save_config_simple(new_config.to_dict(), CONFIG_FILE_NAME)
+        except (OSError, UnicodeError) as error:
+            self.server.logger.error("Failed to save AutoSaveRestart config: %s", error)
+            source.reply(self._styled_text(self.config.messages.config_save_failed, RColor.red))
+            return
+
+        with self._lock:
+            if self._shutdown:
+                return
+            self.config = new_config
+            self._refresh_announcement_locked()
+        self._command_announce_status(source)
+
+    def _refresh_announcement_locked(self) -> None:
+        self._announcement_generation += 1
+        announcement = self.config.announcement
+        if not announcement.enabled or self._maintenance or not self._startup_done:
+            return
+        deadline = time.monotonic() + announcement.interval_seconds
+        future = self.server.schedule_task(
+            self._announcement_worker(self._announcement_generation, announcement, deadline)
+        )
+        future.add_done_callback(self._on_cycle_done)
+
+    async def _announcement_worker(
+        self, generation: int, announcement: AnnouncementConfig, deadline: float,
+    ) -> None:
+        def active() -> bool:
+            with self._lock:
+                return not self._shutdown and generation == self._announcement_generation
+
+        def send() -> bool:
+            if not active() or not self.server.is_server_running():
+                return False
+            try:
+                self._deliver(Broadcast(announcement.text))
+            except (OSError, UnicodeError) as error:
+                self.server.logger.error("Failed to send periodic announcement: %s", error)
+            return True
+
+        while await self._wait_until(deadline, active):
+            if not await self._run_on_executor(send):
+                return
+            deadline += announcement.interval_seconds
+            now = time.monotonic()
+            if deadline <= now:
+                deadline = now + announcement.interval_seconds
 
     # ------------------------------------------------------------------
     # 排期
@@ -1263,7 +1501,7 @@ class AutoSaveManager:
         两个时间都以 monotonic 绝对时刻保存，因此 delay 指令只需修改
         _next_restart_at 即可生效，不必重新累计整个间隔。
         """
-        if self._shutdown or self._awaiting_startup:
+        if self._shutdown or self._awaiting_startup or self._maintenance or self._pending_stop is not None:
             return
 
         if increment_generation:
@@ -1275,12 +1513,10 @@ class AutoSaveManager:
             self._next_auto_save_at = now + self.config.interval_seconds
 
         restart_at = self._next_restart_at
-        if restart_at is not None and restart_at <= now:
-            # 已过期的时间点在服务端重启后才会出现，顺延一个完整周期避免立即触发。
-            restart_at = now + max(1, self.config.restart.interval_seconds)
-            self._next_restart_at = restart_at
-
-        if restart_at is not None and restart_at <= self._next_auto_save_at:
+        if (
+            restart_at is not None
+            and restart_at - self.config.warning_seconds <= self._next_auto_save_at
+        ):
             target = restart_at
             kind = FlowKind.RESTART
         else:
@@ -1300,7 +1536,7 @@ class AutoSaveManager:
         self._current_flow_save_at = None
 
         future = self.server.schedule_task(
-            self._automatic_cycle(generation, prewarning_delay, kind)
+            self._automatic_cycle(generation, prewarning_delay, kind, restart_at=target if kind is FlowKind.RESTART else None)
         )
         self._cycle_future = future
         future.add_done_callback(self._on_cycle_done)
@@ -1310,81 +1546,56 @@ class AutoSaveManager:
         generation: int,
         prewarning_delay: float,
         kind: FlowKind,
+        *,
+        restart_at: Optional[float] = None,
     ) -> None:
-        try:
-            if prewarning_delay > 0 and not await self._interruptible_sleep(
-                prewarning_delay,
-                generation,
-            ):
-                return
-        except asyncio.CancelledError:
+        if restart_at is not None:
+            prewarning_delay = restart_at - self.config.warning_seconds - time.monotonic()
+        if not await self._interruptible_sleep(prewarning_delay, generation):
+            await self._announce_cancellation_if_needed(generation)
+            self._finish_flow(generation, kind, scheduled_restart_at=restart_at)
             return
 
         with self._lock:
-            if not self._is_generation_valid_locked(generation):
-                return
+            ready = self._is_action_allowed_locked(generation)
+            if ready:
+                deadline = restart_at if restart_at is not None else time.monotonic() + self.config.warning_seconds
+                self._flow_active = True
+                self._flow_kind = kind
+                self._phase = Phase.WARNING
+                self._next_auto_save_at = None
+                self._current_flow_save_at = deadline
 
-            self._flow_active = True
-            self._flow_kind = kind
-            self._restart_dispatched = False
-            self._phase = Phase.WARNING
-            self._next_auto_save_at = None
-            self._current_flow_save_at = (
-                time.monotonic() + self.config.warning_seconds
-            )
-            self._cancel_reason = None
-            self._cancel_requested = False
-
-        await self._run_save_flow(generation, kind)
-
-    async def _manual_cycle(
-        self,
-        generation: int,
-        kind: FlowKind,
-    ) -> None:
-        await self._run_save_flow(generation, kind)
+        if ready:
+            await self._run_save_flow(generation, kind, deadline=deadline, scheduled_restart_at=restart_at)
+        else:
+            await self._announce_cancellation_if_needed(generation)
+            self._finish_flow(generation, kind, scheduled_restart_at=restart_at)
 
     async def _delayed_manual_cycle(
         self,
         generation: int,
         kind: FlowKind,
         delay_seconds: int,
+        deadline: float,
         actor: str,
+        custom_message: Optional[str],
     ) -> None:
-        """
-        预约流程：先播报发起提示，按剩余时间折半提醒，到点转入正式流程。
-
-        折半提醒在剩余时间降到预警时长（且不低于 MIN_ANNOUNCE_REMAINING_SECONDS）
-        时停止，剩余区间交给正式流程的预警与逐秒倒计时，避免临近停止时播报过密。
-        """
+        warning_seconds = min(
+            RESTART_APPOINTMENT_COUNTDOWN_SECONDS if kind is FlowKind.RESTART else self.config.warning_seconds,
+            delay_seconds,
+        )
         delegated = False
         try:
-            if not await self._run_delayed_phase(
-                generation,
-                kind,
-                delay_seconds,
-                actor,
-            ):
-                await self._announce_cancellation_if_needed(generation)
-                return
+            if delay_seconds > warning_seconds or kind is not FlowKind.RESTART:
+                if not await self._run_delayed_phase(
+                    generation, kind, delay_seconds, deadline, warning_seconds, actor, custom_message,
+                ):
+                    return
 
-            config_snapshot = self.config
-            warning_seconds = min(
-                config_snapshot.warning_seconds,
-                delay_seconds,
-            )
-            countdown_seconds = min(
-                config_snapshot.countdown_seconds,
-                warning_seconds,
-            )
-            self._enter_flow_phase(generation, warning_seconds)
-            # 转交 _run_save_flow 之后，收尾由它负责，避免重复排期。
             delegated = True
             await self._run_save_flow(
-                generation,
-                kind,
-                warning_seconds=warning_seconds,
-                countdown_seconds=countdown_seconds,
+                generation, kind, warning_seconds=warning_seconds, deadline=deadline, custom_message=custom_message,
             )
         except asyncio.CancelledError:
             pass
@@ -1402,7 +1613,10 @@ class AutoSaveManager:
         generation: int,
         kind: FlowKind,
         delay_seconds: int,
+        deadline: float,
+        warning_seconds: int,
         actor: str,
+        custom_message: Optional[str],
     ) -> bool:
         """
         推进预约等待阶段，返回 False 表示流程被取消或插件正在卸载。
@@ -1412,12 +1626,7 @@ class AutoSaveManager:
         """
         config_snapshot = self.config
         action = self._flow_action_text(kind)
-        started_at = time.monotonic()
-        deadline = started_at + delay_seconds
-        warning_seconds = min(
-            config_snapshot.warning_seconds,
-            delay_seconds,
-        )
+        started_at = deadline - delay_seconds
         flow_start_at = deadline - warning_seconds
         announce_points = self._announce_points(
             delay_seconds,
@@ -1428,6 +1637,7 @@ class AutoSaveManager:
 
         if not await self._broadcast_async(
             Broadcast(
+                self._restart_template(custom_message, delay_seconds) if custom_message is not None else
                 self._format_message(
                     config_snapshot.messages.schedule_announce,
                     action=action,
@@ -1459,14 +1669,17 @@ class AutoSaveManager:
 
             wake_at = min(candidates)
             if wake_at > now:
-                if not await self._delayed_wait(wake_at - now, generation):
+                if not await self._interruptible_sleep(wake_at - now, generation):
                     return False
                 now = time.monotonic()
 
+            if now >= flow_start_at:
+                break
             if announce_points and now >= announce_points[0][0] - 0.5:
                 _due_at, remaining_seconds = announce_points.pop(0)
                 if not await self._broadcast_async(
                     Broadcast(
+                        self._restart_template(custom_message, remaining_seconds) if custom_message is not None else
                         self._format_message(
                             config_snapshot.messages.schedule_tick,
                             action=action,
@@ -1489,10 +1702,7 @@ class AutoSaveManager:
                 ):
                     return False
 
-        remaining_wait = flow_start_at - time.monotonic()
-        if remaining_wait > 0:
-            return await self._delayed_wait(remaining_wait, generation)
-        return True
+        return await self._interruptible_sleep(flow_start_at - time.monotonic(), generation)
 
     @staticmethod
     def _announce_points(
@@ -1516,27 +1726,6 @@ class AutoSaveManager:
             points.append((deadline - remaining, int(remaining)))
         return points
 
-    async def _delayed_wait(self, seconds: float, generation: int) -> bool:
-        """
-        预约等待期间的分段睡眠，逐段检查取消请求与插件卸载状态。
-
-        与 _interruptible_sleep 的区别在于同时响应 interrupt 与 cancel，
-        使长达数小时的预约可以被立即打断。
-        """
-        remaining = float(seconds)
-        while remaining > 0:
-            with self._lock:
-                if self._shutdown or self._cancel_requested:
-                    return False
-                if not self._is_generation_valid_locked(generation):
-                    return False
-            step = min(SHUTDOWN_POLL_INTERVAL_SECONDS, remaining)
-            await asyncio.sleep(step)
-            remaining -= step
-
-        with self._lock:
-            return self._is_action_allowed_locked(generation)
-
     async def _execute_periodic_save(
         self,
         config_snapshot: AutoSaveConfig,
@@ -1552,15 +1741,6 @@ class AutoSaveManager:
             config_snapshot.save_command,
             generation,
         )
-
-    def _enter_flow_phase(self, generation: int, warning_seconds: int) -> None:
-        with self._lock:
-            if not self._is_action_allowed_locked(generation):
-                return
-            self._phase = Phase.WARNING
-            self._current_flow_save_at = (
-                time.monotonic() + warning_seconds
-            )
 
     def _flow_templates(
         self,
@@ -1595,14 +1775,11 @@ class AutoSaveManager:
         kind: FlowKind,
         *,
         warning_seconds: Optional[int] = None,
-        countdown_seconds: Optional[int] = None,
+        deadline: Optional[float] = None,
+        scheduled_restart_at: Optional[float] = None,
+        custom_message: Optional[str] = None,
     ) -> None:
-        """
-        执行「预警 → 静默等待 → 逐秒倒计时 → 保存 → 收尾」流程。
-
-        warning_seconds / countdown_seconds 用于预约流程：预约时长短于默认
-        预警时长时，按实际时长缩短预警与倒计时，避免停止时刻被拖后。
-        """
+        """推进保存或停服流程。重启使用固定截止时刻，保存和关服保留原有节奏。"""
         try:
             if not await self._server_running_async(generation):
                 self.server.logger.info(
@@ -1616,74 +1793,28 @@ class AutoSaveManager:
                 if warning_seconds is None
                 else warning_seconds
             )
-            countdown = (
-                config_snapshot.countdown_seconds
-                if countdown_seconds is None
-                else countdown_seconds
-            )
-            countdown = min(countdown, warning)
-            silent_wait = warning - countdown
-
             warning_template, countdown_template, busy_template, done_template = (
                 self._flow_templates(config_snapshot, kind)
             )
 
-            if warning > 0:
-                self._set_phase(generation, Phase.WARNING)
-                warning_message = self._format_message(
-                    warning_template,
-                    seconds=warning,
-                )
-                if not await self._broadcast_async(
-                    Broadcast(warning_message, RColor.gold),
-                    generation,
+            if kind is FlowKind.RESTART:
+                if deadline is None:
+                    deadline = time.monotonic() + warning
+                if not await self._run_restart_countdown(
+                    generation, deadline, warning, config_snapshot, custom_message,
                 ):
                     return
-
-            if silent_wait > 0:
-                self._set_phase(generation, Phase.SILENT_WAIT)
-                if not await self._interruptible_sleep(
-                    silent_wait,
-                    generation,
-                ):
-                    return
-
-            for seconds in range(
-                countdown,
-                0,
-                -1,
+            elif not await self._run_save_countdown(
+                generation, warning, min(config_snapshot.countdown_seconds, warning),
+                warning_template, countdown_template,
             ):
-                if not self._set_countdown(generation, seconds):
-                    return
-
-                countdown_message = self._format_message(
-                    countdown_template,
-                    seconds=seconds,
-                )
-                countdown_color = (
-                    RColor.red if seconds <= 5 else RColor.yellow
-                )
-                if not await self._broadcast_async(
-                    Broadcast(
-                        countdown_message,
-                        countdown_color,
-                        bold=seconds <= 5,
-                    ),
-                    generation,
-                ):
-                    return
-                await asyncio.sleep(1)
+                return
 
             if not self._set_phase(generation, Phase.SAVING):
                 return
 
-            if not await self._broadcast_async(
-                Broadcast(
-                    busy_template,
-                    RColor.aqua,
-                    bold=True,
-                ),
-                generation,
+            if custom_message is None and not await self._broadcast_async(
+                Broadcast(busy_template, RColor.aqua, bold=True), generation,
             ):
                 return
 
@@ -1713,7 +1844,125 @@ class AutoSaveManager:
             try:
                 await self._announce_cancellation_if_needed(generation)
             finally:
-                self._finish_flow(generation, kind)
+                self._finish_flow(generation, kind, scheduled_restart_at=scheduled_restart_at)
+
+    async def _run_save_countdown(
+        self, generation: int, warning: int, countdown: int,
+        warning_template: str, countdown_template: str,
+    ) -> bool:
+        if warning > 0:
+            self._set_phase(generation, Phase.WARNING)
+            message = self._format_message(warning_template, seconds=warning)
+            if not await self._broadcast_async(Broadcast(message, RColor.gold), generation):
+                return False
+
+        silent_wait = warning - countdown
+        if silent_wait > 0:
+            self._set_phase(generation, Phase.SILENT_WAIT)
+            if not await self._interruptible_sleep(silent_wait, generation):
+                return False
+
+        for seconds in range(countdown, 0, -1):
+            if not self._set_countdown(generation, seconds):
+                return False
+            message = self._format_message(countdown_template, seconds=seconds)
+            color = RColor.red if seconds <= 5 else RColor.yellow
+            if not await self._broadcast_async(Broadcast(message, color, bold=seconds <= 5), generation):
+                return False
+            if not await self._interruptible_sleep(1, generation):
+                return False
+        return True
+
+    def _restart_template(self, template: str, seconds: int) -> str:
+        return self._format_message(template, seconds=seconds, remaining=self._format_duration(seconds))
+
+    async def _run_restart_countdown(
+        self, generation: int, deadline: float, warning: int,
+        config: AutoSaveConfig, custom_message: Optional[str],
+    ) -> bool:
+        limit = warning
+        first: Optional[int] = None
+        while limit > 0:
+            seconds = await self._run_on_executor(
+                lambda: self._restart_tick_sync(generation, deadline, limit, first, config, custom_message),
+            )
+            if seconds is None:
+                return False
+            if seconds == 0:
+                break
+            if first is None:
+                first = seconds
+
+            # 从固定停服时刻反推下一个计时点，避免调度开销逐秒累积。
+            if not await self._interruptible_sleep(deadline - seconds + 1 - time.monotonic(), generation):
+                return False
+            limit = seconds - 1
+        return True
+
+    def _restart_tick_sync(
+        self, generation: int, deadline: float, limit: int, first: Optional[int],
+        config: AutoSaveConfig, custom_message: Optional[str],
+    ) -> Optional[int]:
+        # 执行器排队期间可能跨过整秒。在发送时取当前值，不补发过期数字。
+        seconds = min(limit, math.ceil(deadline - time.monotonic()))
+        if seconds <= 0:
+            return 0
+        first_tick = first is None
+        template = custom_message or (
+            config.messages.restart_warning if first_tick else config.messages.restart_countdown
+        )
+        color = RColor.red if seconds <= 5 else RColor.gold if first_tick else RColor.yellow
+        message = Broadcast(self._restart_template(template, seconds), color, bold=seconds <= 5)
+        if not self._set_countdown(generation, seconds) or not self._broadcast_sync(message, generation):
+            return None
+        marker = first_tick or seconds == (first + 1) // 2
+        if config.restart_title and (marker or seconds <= RESTART_TITLE_FINAL_SECONDS):
+            self._send_restart_title(generation, seconds, custom_message)
+        return seconds
+
+    def _send_restart_title(self, generation: int, seconds: int, custom_message: Optional[str]) -> None:
+        # Crucible 1.7.10 的原生命令处理器无法处理空服上的 @a，按玩家名发送。
+        with self._lock:
+            if not self._is_action_allowed_locked(generation) or not self._online_players:
+                return
+            players = tuple(self._online_players.items())
+            if self._restart_title_generation != generation:
+                self._restart_title_generation = generation
+                self._restart_title_players.clear()
+
+        final_seconds = seconds <= RESTART_TITLE_FINAL_SECONDS
+        color = "red" if final_seconds else "gold"
+        subtitle = self._restart_template(custom_message, seconds) if custom_message else "计划重启，请稍后重连"
+        title_data = json.dumps({"text": f"{seconds} 秒后重启", "color": color, "bold": True}, ensure_ascii=False)
+        subtitle_data = json.dumps({"text": self._sanitize_text(subtitle), "color": "yellow"}, ensure_ascii=False)
+        # 最后十秒每秒更新，24 tick 的显示时间覆盖相邻更新之间的少量延迟。
+        timing = "0 24 0" if final_seconds else "5 50 10"
+        for key, player in players:
+            try:
+                self.server.execute(f"title {player} times {timing}")
+                self.server.execute(f"title {player} subtitle {subtitle_data}")
+                self.server.execute(f"title {player} title {title_data}")
+                with self._lock:
+                    self._restart_title_players.add(key)
+            except (OSError, UnicodeError) as error:
+                self.server.logger.warning("Failed to send restart title to %s: %s", player, error)
+
+    def _clear_cancelled_title(self, generation: int) -> None:
+        with self._lock:
+            if not (
+                self._is_generation_valid_locked(generation) and self._cancel_requested
+                and self._restart_title_generation == generation
+            ):
+                return
+            players = tuple(player for key, player in self._online_players.items() if key in self._restart_title_players)
+            self._restart_title_generation = None
+            self._restart_title_players.clear()
+        if self.server.is_server_running():
+            for player in players:
+                try:
+                    self.server.execute(f"title {player} clear")
+                except (OSError, UnicodeError) as error:
+                    self.server.logger.warning("Failed to clear restart title for %s: %s", player, error)
 
     async def _dispatch_restart_async(self, generation: int) -> bool:
         return await self._run_on_executor(
@@ -1728,7 +1977,8 @@ class AutoSaveManager:
         if not self.server.is_server_running():
             return False
 
-        self._restart_dispatched = True
+        with self._lock:
+            self._pending_stop = StopIntent.SHUTDOWN if kind is FlowKind.SHUTDOWN else StopIntent.RESTART
         if kind is FlowKind.SHUTDOWN:
             # 关服前先关闭守护，否则服务端退出会被 on_server_stop 重新拉起。
             with self._lock:
@@ -1738,12 +1988,15 @@ class AutoSaveManager:
             return True
 
         command = self._sanitize_text(self.config.restart.stop_command)
-        if self._guard_enabled:
-            # 守护开启时只停止服务端，由 on_server_stop 触发重新拉起。
+        self._apply_exit_flag()
+        try:
             self.server.execute(command)
-        else:
-            # 守护关闭时让 MCDR 一并退出，避免 MCDR 停留在无服务端状态。
-            self.server.stop_exit()
+        except (OSError, UnicodeError) as error:
+            with self._lock:
+                self._pending_stop = None
+            self._apply_exit_flag()
+            self.server.logger.error("Failed to send restart stop command: %s", error)
+            return False
         return True
 
     async def _announce_cancellation_if_needed(
@@ -1755,7 +2008,10 @@ class AutoSaveManager:
                 return
             reason = self._cancel_reason
             kind = self._flow_kind
+            clear_title = self._cancel_requested and self._restart_title_generation == generation
 
+        if clear_title:
+            await self._run_on_executor(lambda: self._clear_cancelled_title(generation))
         if reason is None:
             return
 
@@ -1781,9 +2037,10 @@ class AutoSaveManager:
         self._current_flow_save_at = None
         self._cancel_reason = None
         self._cancel_requested = False
-        self._restart_dispatched = False
 
-    def _finish_flow(self, generation: int, kind: FlowKind) -> None:
+    def _finish_flow(
+        self, generation: int, kind: FlowKind, *, scheduled_restart_at: Optional[float] = None,
+    ) -> None:
         with self._lock:
             if not self._is_generation_valid_locked(generation):
                 return
@@ -1794,7 +2051,7 @@ class AutoSaveManager:
             self._cancel_reason = None
             self._cancel_requested = False
 
-            if self._restart_dispatched:
+            if self._pending_stop is not None:
                 # 服务端即将退出，排期推迟到重新启动完成后由 handle_server_startup 建立。
                 self._awaiting_startup = True
                 self._next_auto_save_at = None
@@ -1802,14 +2059,11 @@ class AutoSaveManager:
                 return
 
             now = time.monotonic()
-            if kind is FlowKind.RESTART:
-                # 本轮重启被取消或未发出，顺延一个完整周期后再试。
-                if self.config.restart.timed_restart_enabled:
-                    self._next_restart_at = (
-                        now + self.config.restart.interval_seconds
-                    )
-                else:
-                    self._next_restart_at = None
+            if scheduled_restart_at is not None and self._next_restart_at == scheduled_restart_at:
+                self._next_restart_at = self._compute_next_restart_at(now, skip_through=scheduled_restart_at)
+            elif self._next_restart_at is not None and self._next_restart_at <= now:
+                # 手动流程占用排期时，跳过已过期的重启，避免直接停服而未播报。
+                self._next_restart_at = self._compute_next_restart_at(now)
             self._next_auto_save_at = now + self.config.interval_seconds
             self._schedule_auto_cycle_locked()
 
@@ -1851,18 +2105,11 @@ class AutoSaveManager:
         取消检查必须放在这里，否则流程在「预警后的静默等待」阶段收不到取消指令，
         会出现 cancel 之后仍然照常重启的问题。
         """
-        remaining = float(seconds)
-        while remaining > 0:
+        def active() -> bool:
             with self._lock:
-                if self._shutdown:
-                    return False
-                if not self._is_action_allowed_locked(generation):
-                    return False
-            step = min(SHUTDOWN_POLL_INTERVAL_SECONDS, remaining)
-            await asyncio.sleep(step)
-            remaining -= step
-        with self._lock:
-            return self._is_action_allowed_locked(generation)
+                return self._is_action_allowed_locked(generation)
+
+        return await self._wait_until(time.monotonic() + seconds, active)
 
     async def _server_running_async(self, generation: int) -> bool:
         return await self._run_on_executor(
@@ -2002,23 +2249,31 @@ class AutoSaveManager:
         return True
 
     async def _run_on_executor(self, callback: Callable[[], T]) -> T:
-        future = self.server.schedule_task(callback)
+        completion: Future[T] = Future()
         with self._lock:
             if self._shutdown:
-                future.cancel()
-            else:
-                self._executor_futures.add(future)
-        future.add_done_callback(self._on_executor_done)
-        # MCDR 停机时同步执行器可能已不再消费任务，future 会永远悬空；
-        # 限时等待保证本协程一定能够结束，不阻塞 AsyncTaskExecutor 排空。
-        return await asyncio.wait_for(
-            asyncio.wrap_future(future),
-            timeout=EXECUTOR_WAIT_TIMEOUT_SECONDS,
-        )
+                raise asyncio.CancelledError
+            self._executor_futures.add(completion)
 
-    def _on_executor_done(self, future: Future[Any]) -> None:
-        with self._lock:
-            self._executor_futures.discard(future)
+        def invoke() -> None:
+            if not completion.set_running_or_notify_cancel():
+                return
+            try:
+                completion.set_result(callback())
+            except BaseException as error:
+                completion.set_exception(error)
+
+        try:
+            # MCDR 会无条件写入其 future。只等待与取消本插件的桥接对象。
+            self.server.schedule_task(invoke)
+            return await asyncio.wait_for(
+                asyncio.wrap_future(completion),
+                timeout=EXECUTOR_WAIT_TIMEOUT_SECONDS,
+            )
+        finally:
+            completion.cancel()
+            with self._lock:
+                self._executor_futures.discard(completion)
 
     def _on_cycle_done(self, future: Future[Any]) -> None:
         with self._lock:

@@ -398,6 +398,7 @@ class GuardTests(unittest.TestCase):
         manager.handle_server_start()
         manager.handle_server_startup()
 
+        self.server.running = False
         manager.handle_server_stop(0)
 
         deadline = time.monotonic() + 2
@@ -437,6 +438,7 @@ class GuardTests(unittest.TestCase):
         for _ in range(3):
             manager.handle_server_start()
             manager.handle_server_startup()
+            self.server.running = False
             manager.handle_server_stop(1)
             time.sleep(0.1)
 
@@ -632,8 +634,8 @@ class ScheduleTests(unittest.TestCase):
         source = FakeSource()
 
         with manager._lock:
-            before = manager._next_restart_at
-        assert before is not None
+            before = time.monotonic() + 15
+            manager._next_restart_at = before
 
         manager._command_interrupt(source)
 
@@ -863,7 +865,7 @@ class ScheduledFlowTests(unittest.TestCase):
             "interval_seconds",
             new_callable=mock.PropertyMock,
             return_value=0.5,
-        ):
+        ), mock.patch("autosave.plugin.RESTART_APPOINTMENT_COUNTDOWN_SECONDS", 1):
             manager._command_restart(source, {"duration": "2s"})
             self.assertTrue(
                 self._wait_for(
